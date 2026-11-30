@@ -10,7 +10,7 @@ $lang['Orboni.meta.secret_key_note'] = 'In the Orboni dashboard, Developers → 
 $lang['Orboni.meta.webhook_secret'] = 'Webhook signing secret';
 $lang['Orboni.meta.webhook_secret_note'] = 'Under Developers → Webhooks, add an endpoint at the address below with every event, or at least the checkout.session.* ones, and paste its signing secret (whsec_…) here.';
 $lang['Orboni.webhook'] = 'Webhook address';
-$lang['Orboni.webhook_note'] = 'Orboni tells Blesta of each payment at this address. Payments still show once the client comes back from the payment page, but one confirmed later is recorded only by the webhook.';
+$lang['Orboni.webhook_note'] = 'Orboni tells Blesta of each payment at this address. Payments still show once the client comes back from the payment page, but one confirmed later is recorded only by the webhook, or by the gateway\'s cron.php (step 6 in its README).';
 $lang['Orboni.wallets_note'] = 'Payments go to the wallets you set under Wallets in the Orboni dashboard.';
 
 // Payment step
@@ -45,6 +45,6 @@ $lang['Orboni.!error.in_progress'] = 'A crypto payment for this is already on it
 $lang['Orboni.!error.signature.invalid'] = 'Orboni webhook refused: its signature does not match the webhook signing secret.';
 $lang['Orboni.!error.session.missing'] = 'The request names no Orboni payment.';
 $lang['Orboni.!error.session.busy'] = 'Another request is recording this Orboni payment; Orboni sends the webhook again.';
-$lang['Orboni.!error.session.unavailable'] = 'Orboni could not be reached to confirm the payment; it is checked again when Orboni retries the webhook.';
+$lang['Orboni.!error.session.unavailable'] = 'Orboni could not be reached to confirm the payment; it is checked again when Orboni retries the webhook, and by the gateway\'s cron.php.';
 $lang['Orboni.!error.session.foreign'] = 'This Orboni payment was not made by this Blesta.';
 $lang['Orboni.!error.session.unpaid'] = 'No payment has arrived for this payment page.';

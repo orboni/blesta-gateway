@@ -4,14 +4,14 @@ namespace Orboni\Blesta;
 
 /**
  * Orboni's API, as much of it as Blesta needs: make a checkout session, read
- * one back. `Authorization: Bearer sk_…`, JSON both ways, over cURL (which
+ * one back, list the latest. `Authorization: Bearer sk_…`, JSON both ways, over cURL (which
  * Blesta requires).
  *
  * PHP 7.2 syntax: Blesta 5 runs on it.
  */
 class Api
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.0.1';
 
     public const SESSION_ID = '/^cs_(live|test)_[A-Za-z0-9]+$/';
 
@@ -62,6 +62,23 @@ class Api
         }
 
         return $this->request('GET', '/v1/checkout/sessions/'.rawurlencode($id));
+    }
+
+    /**
+     * A page of the sessions made since a time (Unix seconds), newest first.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws ApiException
+     */
+    public function listSessions(int $since, string $after = ''): array
+    {
+        $query = ['limit' => 100, 'created' => ['gte' => $since]];
+        if ($after !== '') {
+            $query['starting_after'] = $after;
+        }
+
+        return $this->request('GET', '/v1/checkout/sessions?'.http_build_query($query, '', '&'));
     }
 
     /**

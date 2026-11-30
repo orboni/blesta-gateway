@@ -32,6 +32,11 @@ use Orboni\Blesta\Text;
  * payment moves: pending while it confirms or waits for the merchant's
  * review, approved once paid, which applies it to the invoices.
  *
+ * Blesta records after validate(), and answers 200 whether it could or not.
+ * So a webhook's answer is 503 until {@see finish()} has seen it recorded,
+ * and Orboni sends it again; the same call then goes on from where Blesta
+ * stopped. cron.php finds the payments no webhook told of.
+ *
  * PHP 7.2 syntax: Blesta 5 runs on it.
  */
 class Orboni extends NonmerchantGateway
@@ -49,6 +54,14 @@ class Orboni extends NonmerchantGateway
     /** Seconds a callback waits for another one about the same session. */
     private const LOCK_WAIT = 10;
 
+    /** The check reads the sessions made in this time, and those still pending here for longer. */
+    private const CHECKED_SECONDS = 3 * 86400;
+
+    private const PENDING_SECONDS = 14 * 86400;
+
+    /** And this many pages of 100 of Orboni's list at most. */
+    private const CHECKED_PAGES = 20;
+
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
         'tron' => 'TRON', 'ethereum' => 'Ethereum', 'bsc' => 'BNB Chain', 'solana' => 'Solana', 'ton' => 'TON',
@@ -65,6 +78,17 @@ class Orboni extends NonmerchantGateway
 
     /** @var Api|null */
     private $api;
+
+    /**
+     * The payment being recorded: its lock, whether a webhook waits for the
+     * answer, and whether Blesta kept it (or how to tell, once it is done).
+     *
+     * @var array{lock: string|null, webhook: bool, kept: bool|Closure}|null
+     */
+    private static $recording;
+
+    /** @var bool */
+    private static $finishes = false;
 
     public function __construct()
     {
@@ -205,7 +229,7 @@ class Orboni extends NonmerchantGateway
             $header = is_string($_SERVER['HTTP_WEBHOOK_SIGNATURE'] ?? null) ? $_SERVER['HTTP_WEBHOOK_SIGNATURE'] : '';
             if (! Signature::verify((string) ($this->meta['webhook_secret'] ?? ''), $raw, $header)) {
                 // Orboni retries, then marks the delivery failed in the dashboard: a wrong secret shows there.
-                $this->respond(400);
+                self::respond(400);
 
                 return $this->fail('signature', 'invalid');
             }
@@ -218,10 +242,12 @@ class Orboni extends NonmerchantGateway
                 return null;
             }
             $sessionId = (string) $object['id'];
+            // Until finish() has seen it recorded.
+            self::respond(503);
         }
 
-        if (! $this->lock($sessionId)) {
-            $this->respond(503);
+        if (! $this->lock($sessionId, ! $returning)) {
+            self::respond(503);
 
             return $this->fail('session', 'busy');
         }
@@ -231,21 +257,131 @@ class Orboni extends NonmerchantGateway
         } catch (ApiException $e) {
             $this->log('orboni/callback', 'Session '.$sessionId.': Orboni did not answer ('.$e->getMessage().').', 'output', false);
             // A webhook is sent again; a client coming back finds it recorded by the webhook.
-            $this->respond(503);
+            self::respond(503);
 
             return $this->fail('session', 'unavailable');
         }
 
         if (! $this->ours($session)) {
+            self::$recording['kept'] = true;
+
             return $this->fail('session', 'foreign');
         }
 
-        $this->log('orboni/callback', ($returning ? 'Client back' : 'Webhook '.$event).': session '.$sessionId.' is '.($session['status'] ?? '?').', '.($session['payment_status'] ?? '?').'.', 'input', true);
-        if ($returning) {
+        $from = $returning ? (PHP_SAPI === 'cli' ? 'Check' : 'Client back') : 'Webhook '.$event;
+        $this->log('orboni/callback', $from.': session '.$sessionId.' is '.($session['status'] ?? '?').', '.($session['payment_status'] ?? '?').'.', 'input', true);
+        if ($returning && PHP_SAPI !== 'cli') {
             $this->sendBack($session);
         }
 
-        return $this->transaction($session, $event);
+        $ids = $this->invoiceIds($session);
+        $kept = $this->kept($sessionId);
+        if ($kept !== null) {
+            $this->refresh($ids);
+        }
+        $transaction = $this->transaction($session, $event, $kept);
+        if ($transaction === null || $this->done($kept, $transaction, $ids)) {
+            // Nothing to record, or all of it is: the client is not written to again.
+            self::$recording['kept'] = true;
+
+            return null;
+        }
+
+        $outdated = $this->outdated($ids);
+        self::$recording['kept'] = function () use ($sessionId, $transaction, $ids, $outdated): bool {
+            return $this->recorded($this->kept($sessionId), $transaction) && array_diff($this->outdated($ids), $outdated) === [];
+        };
+
+        return $transaction;
+    }
+
+    /**
+     * The end of a callback, after Blesta's part: what it kept is read back,
+     * a webhook is answered 200 if it is all there, and the session is let
+     * go. Called as the request ends, and by cron.php after each payment.
+     *
+     * @return bool whether Blesta kept it; false too when nothing was started
+     *              (another request has the session)
+     */
+    public static function finish(): bool
+    {
+        if (self::$recording === null) {
+            return false;
+        }
+        $recording = self::$recording;
+        self::$recording = null;
+
+        $kept = false;
+
+        try {
+            $database = (new Record)->connect();
+            if ($database->inTransaction()) {
+                // Left open by what failed: nothing in it is kept.
+                $database->rollBack();
+            }
+            $kept = $recording['kept'] instanceof Closure ? $recording['kept']() : $recording['kept'];
+        } catch (Throwable $e) {
+            // The database is away.
+        }
+
+        if ($recording['lock'] !== null) {
+            try {
+                (new Record)->query('SELECT RELEASE_LOCK(?)', $recording['lock']);
+            } catch (Throwable $e) {
+                // The connection closing releases it as well.
+            }
+        }
+        if ($kept && $recording['webhook']) {
+            self::respond(200);
+        }
+
+        return $kept;
+    }
+
+    /**
+     * The sessions whose payment Blesta does not show as it is now, for
+     * cron.php: no webhook told of them, or Blesta could not record them.
+     *
+     * @return list<string>
+     *
+     * @throws ApiException
+     */
+    public function unrecorded(): array
+    {
+        $pending = (new Record)->query(
+            "SELECT transaction_id FROM transactions WHERE gateway_id = ? AND status = 'pending' AND date_added > ? ORDER BY id",
+            [$this->gateway_id, gmdate('Y-m-d H:i:s', time() - self::PENDING_SECONDS)]
+        )->fetchAll();
+        $found = [];
+        foreach ($pending as $row) {
+            if (preg_match(Api::SESSION_ID, (string) $row->transaction_id) === 1) {
+                $found[(string) $row->transaction_id] = true;
+            }
+        }
+
+        $since = time() - self::CHECKED_SECONDS;
+        $after = '';
+        for ($page = 0; $page < self::CHECKED_PAGES; $page++) {
+            $list = $this->api()->listSessions($since, $after);
+            $sessions = is_array($list['data'] ?? null) ? $list['data'] : [];
+            foreach ($sessions as $session) {
+                if (! is_array($session) || ! $this->ours($session)) {
+                    continue;
+                }
+                $kept = $this->kept((string) $session['id']);
+                $transaction = $this->transaction($session, '', $kept);
+                if ($transaction !== null && ! $this->done($kept, $transaction, $this->invoiceIds($session))) {
+                    $found[(string) $session['id']] = true;
+                }
+            }
+            $last = end($sessions);
+            if (empty($list['has_more']) || ! is_array($last)) {
+                break;
+            }
+            $after = (string) ($last['id'] ?? '');
+        }
+
+        return array_keys($found);
     }
 
     /**
@@ -271,7 +407,7 @@ class Orboni extends NonmerchantGateway
             return $this->fail('session', 'foreign');
         }
 
-        $transaction = $this->transaction($session, '', false);
+        $transaction = $this->transaction($session, '', null);
         if ($transaction === null) {
             return $this->fail('session', 'unpaid');
         }
@@ -280,12 +416,14 @@ class Orboni extends NonmerchantGateway
     }
 
     /**
-     * The transaction Blesta keeps for a session, as the session is now.
+     * The transaction Blesta is to keep for a session, as the session is now;
+     * null when there is nothing to say.
      *
      * @param  array<string, mixed>  $session
+     * @param  object|null  $kept  the one Blesta keeps already, see kept()
      * @return array<string, mixed>|null
      */
-    private function transaction(array $session, string $event, bool $lookUp = true): ?array
+    private function transaction(array $session, string $event, $kept): ?array
     {
         $id = (string) $session['id'];
         $status = (string) ($session['status'] ?? '');
@@ -313,22 +451,44 @@ class Orboni extends NonmerchantGateway
             return $result + [
                 'status' => 'approved',
                 'amount' => $this->decimal($due, $currency),
-                'invoices' => $this->verifyInvoices($invoices, $clientId, $currency, $due),
+                'invoices' => $this->verifyInvoices($invoices, $clientId, $currency, $due, $kept),
                 'message' => $this->message($note),
             ];
         }
 
+        // Money that paid it left the chain: the webhook says it, and so does
+        // the session, in case that was lost. Only a transaction Blesta
+        // already keeps is turned down.
+        if ($event === self::REVERSED || ($session['review_reason'] ?? null) === 'reversed') {
+            return $kept === null ? null : $result + [
+                'status' => 'declined',
+                'amount' => $this->decimal($due, $currency),
+                'invoices' => [],
+                'message' => $this->message(Language::_('Orboni.note.reversed', true, Currencies::formatDecimal($session['amount_received'] ?? 0, $currency))),
+            ];
+        }
+
+        $approved = $kept !== null && $kept->status === 'approved';
         if ($status === 'expired' && $payment === 'partially_paid') {
+            if ($approved && Currencies::minor((float) $kept->amount, $currency) > $received) {
+                return null;
+            }
+
             // Orboni will not complete it: what arrived pays what it can, the rest stays due.
             return $result + [
                 'status' => 'approved',
                 'amount' => $this->decimal($received, $currency),
-                'invoices' => $this->allocate($this->verifyInvoices($invoices, $clientId, $currency, $due), $received, $currency),
+                'invoices' => $this->allocate($this->verifyInvoices($invoices, $clientId, $currency, $due, $kept), $received, $currency),
                 'message' => $this->message(Language::_('Orboni.note.partial_expired', true, Currencies::formatDecimal($session['amount_received'] ?? 0, $currency), Currencies::formatDecimal($session['amount_due'] ?? 0, $currency))),
             ];
         }
 
-        if (in_array($payment, ['processing', 'partially_paid', 'held'], true) && $event !== self::REVERSED) {
+        if ($approved) {
+            // Not paid now, but nothing says its money left: it stays.
+            return null;
+        }
+
+        if (in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
             switch ($payment) {
                 case 'held':
                     $note = Language::_('Orboni.note.held', true, (string) ($session['review_reason'] ?? '-'));
@@ -343,15 +503,14 @@ class Orboni extends NonmerchantGateway
             return $result + [
                 'status' => 'pending',
                 'amount' => $this->decimal($due, $currency),
-                'invoices' => $this->verifyInvoices($invoices, $clientId, $currency, $due),
+                'invoices' => $this->verifyInvoices($invoices, $clientId, $currency, $due, $kept),
                 'message' => $this->message($note),
             ];
         }
 
-        // Unpaid now: ran out with nothing sent, or money that paid it left the
-        // chain. Only a transaction Blesta already keeps is turned down; a page
-        // nobody paid leaves no trace.
-        if (! $lookUp || ! $this->recorded($id)) {
+        // Ran out with nothing sent: only a transaction Blesta already keeps
+        // is turned down; a page nobody paid leaves no trace.
+        if ($kept === null) {
             return null;
         }
 
@@ -359,9 +518,7 @@ class Orboni extends NonmerchantGateway
             'status' => 'declined',
             'amount' => $this->decimal($due, $currency),
             'invoices' => [],
-            'message' => $this->message($event === self::REVERSED
-                ? Language::_('Orboni.note.reversed', true, Currencies::formatDecimal($session['amount_received'] ?? 0, $currency))
-                : Language::_('Orboni.note.expired', true)),
+            'message' => $this->message(Language::_('Orboni.note.expired', true)),
         ];
     }
 
@@ -492,23 +649,23 @@ class Orboni extends NonmerchantGateway
 
     /**
      * The invoices a session was made for, if they still belong to its
-     * client and currency and ask no more than it pays. Otherwise the
-     * payment stays the client's credit, applied to nothing.
+     * client and currency and ask no more than it pays, each with no more
+     * than it still asks: Blesta applies all of them or none, so one paid
+     * another way would hold up the rest. Otherwise the payment stays the
+     * client's credit, applied to nothing.
      *
      * @param  list<array{id: int, amount: int}>  $invoices
+     * @param  object|null  $kept  the payment's transaction, see kept()
      * @return list<array{id: int, amount: string}>
      */
-    private function verifyInvoices(array $invoices, int $clientId, string $currency, int $paid): array
+    private function verifyInvoices(array $invoices, int $clientId, string $currency, int $paid, $kept): array
     {
-        if ($invoices === []) {
-            return [];
-        }
-        Loader::loadModels($this, ['Invoices']);
+        $rows = $this->invoiceRows(array_column($invoices, 'id'), $kept);
 
         $total = 0;
         foreach ($invoices as $line) {
-            $invoice = $this->Invoices->get($line['id']);
-            if (! $invoice || (int) $invoice->client_id !== $clientId || strcasecmp((string) $invoice->currency, $currency) !== 0 || $line['amount'] <= 0) {
+            $invoice = $rows[$line['id']] ?? null;
+            if ($invoice === null || (int) $invoice->client_id !== $clientId || strcasecmp((string) $invoice->currency, $currency) !== 0 || $line['amount'] <= 0) {
                 $this->log('orboni/callback', 'Invoice '.$line['id'].' is not client '.$clientId.'\'s in '.$currency.'; the payment is kept as credit.', 'output', false);
 
                 return [];
@@ -521,7 +678,11 @@ class Orboni extends NonmerchantGateway
 
         $out = [];
         foreach ($invoices as $line) {
-            $out[] = ['id' => $line['id'], 'amount' => $this->decimal($line['amount'], $currency)];
+            $row = $rows[$line['id']];
+            $amount = min($line['amount'], self::due($row) + Currencies::minor((float) $row->ours, $currency));
+            if ($amount > 0) {
+                $out[] = ['id' => $line['id'], 'amount' => $this->decimal($amount, $currency)];
+            }
         }
 
         return $out;
@@ -549,12 +710,170 @@ class Orboni extends NonmerchantGateway
         return $out;
     }
 
-    /** Whether Blesta already keeps a transaction for this session. */
-    private function recorded(string $sessionId): bool
+    /**
+     * The transaction Blesta keeps for this session, with what it has applied
+     * in all. Read past Blesta's models, which a failed step may have left
+     * half way through a query.
+     *
+     * @return object|null
+     */
+    private function kept(string $sessionId)
     {
-        Loader::loadModels($this, ['Transactions']);
+        $row = (new Record)->query(
+            'SELECT id, status, amount, currency, message,
+                (SELECT IFNULL(SUM(a.amount), 0) FROM transaction_applied a WHERE a.transaction_id = transactions.id) AS applied
+                FROM transactions WHERE transaction_id = ? AND gateway_id = ? ORDER BY id LIMIT 1',
+            [$sessionId, $this->gateway_id]
+        )->fetch();
 
-        return (bool) $this->Transactions->getByTransactionId($sessionId, null, $this->gateway_id ?? null);
+        return $row ?: null;
+    }
+
+    /**
+     * Invoices as the database has them now, by id, with what is applied to
+     * each: by every approved transaction, and by this payment's (`ours`).
+     *
+     * @param  list<int>  $ids
+     * @param  object|null  $kept  the payment's transaction, see kept()
+     * @return array<int, object>
+     */
+    private function invoiceRows(array $ids, $kept = null): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+
+        $rows = (new Record)->query(
+            "SELECT i.id, i.client_id, i.currency, i.status, i.total, i.paid, i.date_closed,
+                (SELECT IFNULL(SUM(a.amount), 0) FROM transaction_applied a INNER JOIN transactions t ON t.id = a.transaction_id
+                    WHERE a.invoice_id = i.id AND t.status = 'approved') AS applied,
+                (SELECT IFNULL(SUM(a.amount), 0) FROM transaction_applied a INNER JOIN transactions t ON t.id = a.transaction_id
+                    WHERE a.invoice_id = i.id AND t.status = 'approved' AND t.id = ?) AS ours
+                FROM invoices i WHERE i.id IN (".implode(', ', array_fill(0, count($ids), '?')).')',
+            array_merge([$kept === null ? 0 : (int) $kept->id], $ids)
+        )->fetchAll();
+
+        $out = [];
+        foreach ($rows as $row) {
+            $out[(int) $row->id] = $row;
+        }
+
+        return $out;
+    }
+
+    /** What an invoice still asks, in its currency's smallest unit; nothing for a draft or a void one. */
+    private static function due($invoice): int
+    {
+        return in_array($invoice->status, ['active', 'proforma'], true)
+            ? max(0, Currencies::minor((float) $invoice->total - (float) $invoice->applied, (string) $invoice->currency))
+            : 0;
+    }
+
+    /**
+     * Whether Blesta keeps what a transaction says, or never will: staff
+     * refunded or voided it, or it is approved already.
+     *
+     * @param  object|null  $kept
+     * @param  array<string, mixed>  $transaction
+     */
+    private function recorded($kept, array $transaction): bool
+    {
+        if ($kept === null) {
+            return false;
+        }
+        if ($kept->status !== $transaction['status']) {
+            return in_array($kept->status, ['void', 'refunded', 'returned'], true)
+                || ($kept->status === 'approved' && $transaction['status'] === 'pending');
+        }
+        if ($kept->status !== 'approved') {
+            return true;
+        }
+
+        // Approved, and nothing of it left that an invoice of its still asks for.
+        $currency = (string) $kept->currency;
+        $left = Currencies::minor((float) $kept->amount - (float) $kept->applied, $currency);
+        $rows = $this->invoiceRows(array_column($transaction['invoices'], 'id'), $kept);
+        foreach ($transaction['invoices'] as $line) {
+            $row = $rows[$line['id']] ?? null;
+            if ($row !== null && min($left, self::due($row), Currencies::minor((float) $line['amount'] - (float) $row->ours, $currency)) > 0) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether nothing is left to do: recorded, word for word, and its
+     * invoices up to date.
+     *
+     * @param  object|null  $kept
+     * @param  array<string, mixed>  $transaction
+     * @param  list<int>  $ids
+     */
+    private function done($kept, array $transaction, array $ids): bool
+    {
+        if (! $this->recorded($kept, $transaction) || $this->outdated($ids) !== []) {
+            return false;
+        }
+        $currency = (string) $kept->currency;
+
+        return $kept->status !== $transaction['status']
+            || ((string) $kept->message === $transaction['message']
+                && Currencies::minor((float) $kept->amount, $currency) === Currencies::minor((float) $transaction['amount'], $currency));
+    }
+
+    /**
+     * The invoices whose paid amount or closing does not follow what is
+     * applied to them: Blesta changes those after it applies a payment or
+     * takes it off, and does not come back to them if that fails.
+     *
+     * @param  list<int>  $ids
+     * @return list<int>
+     */
+    private function outdated(array $ids): array
+    {
+        $out = [];
+        foreach ($this->invoiceRows($ids) as $id => $row) {
+            if (! in_array($row->status, ['active', 'proforma'], true)) {
+                continue;
+            }
+            $currency = (string) $row->currency;
+            $applied = Currencies::minor((float) $row->applied, $currency);
+            if ($applied !== Currencies::minor((float) $row->paid, $currency)
+                || ($applied >= Currencies::minor((float) $row->total, $currency)) !== ($row->date_closed !== null)) {
+                $out[] = $id;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Has Blesta bring them up to date: what it does after it applies a payment.
+     *
+     * @param  list<int>  $ids
+     */
+    private function refresh(array $ids): void
+    {
+        foreach ($this->outdated($ids) as $id) {
+            Loader::loadModels($this, ['Invoices']);
+            $this->Invoices->setClosed($id);
+            $this->log('orboni/callback', 'Invoice '.$id.' did not show what is paid of it; brought up to date.', 'output', true);
+        }
+    }
+
+    /**
+     * The invoices a session was made for.
+     *
+     * @param  array<string, mixed>  $session
+     * @return list<int>
+     */
+    private function invoiceIds(array $session): array
+    {
+        $metadata = (array) ($session['metadata'] ?? []);
+
+        return array_column($this->unserializeInvoices((string) ($metadata['blesta_invoices'] ?? ''), (string) ($session['currency'] ?? '')), 'id');
     }
 
     /**
@@ -604,32 +923,30 @@ class Orboni extends NonmerchantGateway
     }
 
     /**
-     * Held until this request ends, so the webhook and the client coming back
-     * at the same moment are recorded one after the other: the second finds
-     * the first's transaction and updates it.
+     * Held until finish(), so the webhook and the client coming back at the
+     * same moment are recorded one after the other: the second finds the
+     * first's transaction and updates it.
      */
-    private function lock(string $sessionId): bool
+    private function lock(string $sessionId, bool $webhook): bool
     {
         $database = (array) Configure::get('Blesta.database_info');
         $name = 'orboni_'.substr(hash('sha256', ($database['database'] ?? '').'|'.$sessionId), 0, 40);
 
         try {
-            $record = new Record;
-            $row = $record->query('SELECT GET_LOCK(?, ?) AS got', $name, self::LOCK_WAIT)->fetch();
+            $row = (new Record)->query('SELECT GET_LOCK(?, ?) AS got', $name, self::LOCK_WAIT)->fetch();
+            if ((int) ($row->got ?? 0) !== 1) {
+                return false;
+            }
         } catch (Throwable $e) {
-            return true;
-        }
-        if ((int) ($row->got ?? 0) !== 1) {
-            return false;
+            // A database without named locks.
+            $name = null;
         }
 
-        register_shutdown_function(static function () use ($record, $name) {
-            try {
-                $record->query('SELECT RELEASE_LOCK(?)', $name);
-            } catch (Throwable $e) {
-                // The connection closing releases it as well.
-            }
-        });
+        self::$recording = ['lock' => $name, 'webhook' => $webhook, 'kept' => false];
+        if (! self::$finishes) {
+            self::$finishes = true;
+            register_shutdown_function([self::class, 'finish']);
+        }
 
         return true;
     }
@@ -735,12 +1052,14 @@ class Orboni extends NonmerchantGateway
     }
 
     /** The callback's answer to Orboni: anything but 2xx is sent again. */
-    private function respond(int $status): void
+    private static function respond(int $status): void
     {
-        if (! headers_sent()) {
+        if (PHP_SAPI !== 'cli' && ! headers_sent()) {
             http_response_code($status);
             if ($status === 503) {
                 header('Retry-After: 60');
+            } else {
+                header_remove('Retry-After');
             }
         }
     }
